@@ -1,0 +1,199 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: ClearLeg - Probabilistic Winter Fog Connection & Rolling-Delay Advisor
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address subscribed to SNS Watchdog alerts (confirm link after deploy)
+  BedrockModelId:
+    Type: String
+    Default: apac.amazon.nova-lite-v1:0
+    Description: Bedrock inference profile or model ID in ap-south-1
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures: [arm64]
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref ClearLegTable
+        SNAPSHOT_BUCKET: !Ref SnapshotBucket
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+
+Resources:
+  ClearLegHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: ["Content-Type", "Authorization"]
+        AllowMethods: ["GET", "POST", "OPTIONS"]
+
+  ClearLegTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  SnapshotBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: ClearLeg Fog Alerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  IngestWeatherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: ingest.app.lambda_handler
+      Description: Polls NOAA AviationWeather METAR/TAF and Open-Meteo every 15 mins
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClearLegTable
+        - S3CrudPolicy:
+            BucketName: !Ref SnapshotBucket
+      Events:
+        PollEvery15Min:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Enabled: true
+
+  WatchdogCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: watchdog.app.lambda_handler
+      Description: Evaluates trip risk with DynamoDB conditional-write alert idempotency
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClearLegTable
+        - S3ReadPolicy:
+            BucketName: !Ref SnapshotBucket
+
+  TripWatchdogStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: statemachine/watchdog.asl.json
+      DefinitionSubstitutions:
+        WatchdogCheckFunctionArn: !GetAtt WatchdogCheckFunction.Arn
+        AlertTopicArn: !Ref AlertTopic
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref WatchdogCheckFunction
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: api.app.lambda_handler
+      MemorySize: 1024
+      Timeout: 45
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref TripWatchdogStateMachine
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClearLegTable
+        - S3ReadPolicy:
+            BucketName: !Ref SnapshotBucket
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt TripWatchdogStateMachine.Name
+        - Statement:
+            - Effect: Allow
+              Action:
+                - states:DescribeExecution
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: "*"
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /health
+            Method: GET
+        FogStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /fog-status
+            Method: GET
+        Evaluate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /evaluate
+            Method: POST
+        ParseItinerary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /parse-itinerary
+            Method: POST
+        ReplayDec17:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /replay/2026-12-17
+            Method: GET
+        StartWatchdog:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /watchdog/start
+            Method: POST
+        GetWatchdog:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearLegHttpApi
+            Path: /watchdog/{tripId}
+            Method: GET
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL for ClearLeg HTTP API
+    Value: !Sub "https://${ClearLegHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  TableName:
+    Value: !Ref ClearLegTable
+  BucketName:
+    Value: !Ref SnapshotBucket
+  StateMachineArn:
+    Value: !Ref TripWatchdogStateMachine

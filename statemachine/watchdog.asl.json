@@ -1,0 +1,56 @@
+{
+  "Comment": "ClearLeg Durable Trip Watchdog - Re-evaluates fog risk until SWITCH_NOW or max checks",
+  "StartAt": "EvaluateTripRisk",
+  "States": {
+    "EvaluateTripRisk": {
+      "Type": "Task",
+      "Resource": "${WatchdogCheckFunctionArn}",
+      "ResultPath": "$.evaluation",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "DecideAction"
+    },
+    "DecideAction": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            { "Variable": "$.evaluation.decision", "StringEquals": "SWITCH_NOW" },
+            { "Variable": "$.evaluation.shouldNotify", "BooleanEquals": true }
+          ],
+          "Next": "SendSwitchAlert"
+        },
+        {
+          "Variable": "$.evaluation.remainingChecks",
+          "NumericGreaterThan": 0,
+          "Next": "WaitBeforeNextCheck"
+        }
+      ],
+      "Default": "WatchComplete"
+    },
+    "SendSwitchAlert": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertTopicArn}",
+        "Subject.$": "$.evaluation.alertSubject",
+        "Message.$": "$.evaluation.alertBody"
+      },
+      "End": true
+    },
+    "WaitBeforeNextCheck": {
+      "Type": "Wait",
+      "SecondsPath": "$.pollIntervalSeconds",
+      "Next": "EvaluateTripRisk"
+    },
+    "WatchComplete": {
+      "Type": "Succeed"
+    }
+  }
+}

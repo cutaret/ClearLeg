@@ -1,0 +1,24 @@
+﻿# Secrets & local environment
+env.ps1
+.env
+.env.*
+*.local
+*.bak
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# Node / Vite
+frontend/node_modules/
+frontend/dist/
+.vite/
+# Runtime weather cache (keep archived replay JSON in data/)
+data/latest_weather_cache.json
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+
+# AWS SAM build artifacts
+.aws-sam/
