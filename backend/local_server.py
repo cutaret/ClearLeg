@@ -168,6 +168,8 @@ class ParseReq(BaseModel):
 
 
 class EvaluateReq(BaseModel):
+    dayOffset: int = 0
+    hasNextStop: bool = True
     originIcao: str = "VOGO"
     hubIcao: str = "VIDP"
     leg1Mode: str = "FLIGHT"
@@ -267,7 +269,7 @@ def _run_full_eval(payload: Dict[str, Any], trip_id: str = "ACTIVE-TRIP") -> Dic
         alert_already_sent=bool(payload.get("simulateAlertAlreadySent", False)),
     )
     result["cedarAudit"] = cedar_audit
-    result["dataMode"] = "historical-replay" if replay_mode else wx_bundle.get("source", "live")
+    result["dataMode"] = "historical-replay" if replay_mode else ("open-meteo-7day" if day_offset > 0 else wx_bundle.get("source", "live"))
     return result
 
 
