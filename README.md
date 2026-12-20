@@ -2,9 +2,9 @@
 
 ClearLeg helps travelers across **29 Indian cities** decide **whether to wait, switch, or rebook** during winter radiation fog—up to **7 days ahead**—across **Flights, Trains (IRCTC), Cars/Cabs, and 2-Wheeler** trips (both direct 1-stop journeys and 2-stop multi-modal connections).
 
-- **Live Web App:** `https://<your-vercel-app>.vercel.app` _(update after Vercel deploy)_
-- **Live API Health:** `https://<your-render-api>.onrender.com/fog-status` _(free tier may take ~30–50s to wake on first request)_
-- **Demo Video (< 3 min):** `https://youtu.be/<your-video-id>`
+- **Live Web App:** [https://clearleg.vercel.app](https://clearleg.vercel.app/)
+- **Live API Health:** [https://clearleg.onrender.com/fog-status](https://clearleg.onrender.com/fog-status) _(free tier may take ~30–50s to wake on first request)_
+- **Demo Video (< 3 min):** https://youtu.be/<your-video-id>
 - **Repository:** [github.com/cutaret/ClearLeg](https://github.com/cutaret/ClearLeg)
 
 ---
