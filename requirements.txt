@@ -1,5 +1,6 @@
-﻿
-
+boto3
+cedarpy
 fastapi
-
+pydantic
+strands-agents
 uvicorn[standard]
