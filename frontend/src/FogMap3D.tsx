@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { AirportWeather } from './types';
 import { AIRPORTS, AIRPORT_MAP, STATION_MAP, type TransportMode } from './cities';
 
-maplibregl.setWorkerUrl(maplibreWorkerUrl);
+maplibregl.setWorkerUrl('/maplibre/maplibre-gl-worker.mjs');
 
 type GeoJSONInput = Parameters<maplibregl.GeoJSONSource['setData']>[0];
 
