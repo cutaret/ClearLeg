@@ -1,11 +1,14 @@
 import json
+import sys
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from shared.rail_timetable import AIRPORT_INFO
 IST = timezone(timedelta(hours=5, minutes=30))
+SEED_PATH = Path(__file__).resolve().parents[2] / "data" / "forecast_7day_seed.json"
 # (latitude, longitude) for all 29 Indian airports
 AIRPORT_COORDS: Dict[str, Tuple[float, float]] = {
     "VIDP": (28.5562, 77.1025),
@@ -38,8 +41,24 @@ AIRPORT_COORDS: Dict[str, Tuple[float, float]] = {
     "VERC": (23.3143, 85.3217),
     "VOCI": (10.1520, 76.4019),
 }
-FORECAST_CACHE: Dict[str, Any] = {"fetchedAt": 0.0, "rawByIcao": {}}
-CACHE_TTL_SEC = 1800  # 30 minutes
+FORECAST_CACHE: Dict[str, Any] = {
+    "fetchedAt": 0.0,
+    "lastAttemptAt": 0.0,
+    "rawByIcao": {},
+    "isSeedFallback": False,
+}
+CACHE_TTL_SEC = 1800      # 30 minutes for live data
+RETRY_COOLDOWN_SEC = 600  # 10 minutes before retrying after an upstream failure
+def _load_seed_snapshot() -> Dict[str, Dict[str, Any]]:
+    if not SEED_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(SEED_PATH.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("rawByIcao"), dict):
+            return payload["rawByIcao"]
+    except Exception as exc:
+        print(f"[forecast_7day] Failed reading seed snapshot: {exc}", file=sys.stderr)
+    return {}
 def _classify_visibility(vis_m: int) -> Tuple[float, str, str]:
     if vis_m < 175:
         return (0.92, "CAT_IIIB_SEVERE", f"Severe Fog ({vis_m}m forecast)")
@@ -57,7 +76,7 @@ def _horizon_meta(day_offset: int, date_iso: str) -> Dict[str, Any]:
         return {
             "dayOffset": 0,
             "date": date_iso,
-            "horizonLabel": "Today · Live + Hourly",
+            "horizonLabel": "Today \u00b7 Live + Hourly",
             "confidence": "High",
             "confidenceNote": "Live NOAA METAR observations with Open-Meteo hourly fill.",
         }
@@ -65,7 +84,7 @@ def _horizon_meta(day_offset: int, date_iso: str) -> Dict[str, Any]:
         return {
             "dayOffset": 1,
             "date": date_iso,
-            "horizonLabel": "Tomorrow (24–30h Forecast)",
+            "horizonLabel": "Tomorrow (24\u201330h Forecast)",
             "confidence": "High",
             "confidenceNote": "Short-range Open-Meteo hourly visibility & dew-point spread.",
         }
@@ -82,16 +101,16 @@ def _horizon_meta(day_offset: int, date_iso: str) -> Dict[str, Any]:
         "date": date_iso,
         "horizonLabel": f"+{day_offset} Days Early Outlook",
         "confidence": "Early Outlook",
-        "confidenceNote": "Extended planning outlook — enable Trip Watch for an automatic alert if fog locks in.",
+        "confidenceNote": "Extended planning outlook \u2014 enable Trip Watch for an automatic alert if fog locks in.",
     }
 def _fetch_open_meteo_raw(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
     now = time.time()
-    if (
-        not force_refresh
-        and FORECAST_CACHE["rawByIcao"]
-        and (now - FORECAST_CACHE["fetchedAt"]) < CACHE_TTL_SEC
-    ):
-        return FORECAST_CACHE["rawByIcao"]
+    if not force_refresh and FORECAST_CACHE["rawByIcao"]:
+        if not FORECAST_CACHE["isSeedFallback"] and (now - FORECAST_CACHE["fetchedAt"]) < CACHE_TTL_SEC:
+            return FORECAST_CACHE["rawByIcao"]
+        if FORECAST_CACHE["isSeedFallback"] and (now - FORECAST_CACHE["lastAttemptAt"]) < RETRY_COOLDOWN_SEC:
+            return FORECAST_CACHE["rawByIcao"]
+    FORECAST_CACHE["lastAttemptAt"] = now
     icaos = list(AIRPORT_COORDS.keys())
     lats = ",".join(f"{AIRPORT_COORDS[k][0]:.4f}" for k in icaos)
     lons = ",".join(f"{AIRPORT_COORDS[k][1]:.4f}" for k in icaos)
@@ -105,17 +124,39 @@ def _fetch_open_meteo_raw(force_refresh: bool = False) -> Dict[str, Dict[str, An
     url = f"https://api.open-meteo.com/v1/forecast?{params}"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "ClearLeg/1.0"})
-        with urllib.request.urlopen(req, timeout=14) as resp:
+        with urllib.request.urlopen(req, timeout=16) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         items = data if isinstance(data, list) else [data]
         by_icao: Dict[str, Dict[str, Any]] = {}
         for icao, item in zip(icaos, items):
-            by_icao[icao] = item.get("hourly", {})
-        FORECAST_CACHE["rawByIcao"] = by_icao
-        FORECAST_CACHE["fetchedAt"] = now
-        return by_icao
-    except Exception:
+            hourly = item.get("hourly", {})
+            if hourly:
+                by_icao[icao] = hourly
+        if by_icao:
+            FORECAST_CACHE["rawByIcao"] = by_icao
+            FORECAST_CACHE["fetchedAt"] = now
+            FORECAST_CACHE["isSeedFallback"] = False
+            return by_icao
+    except Exception as exc:
+        print(f"[forecast_7day] Open-Meteo live fetch failed, using cached snapshot: {exc}", file=sys.stderr)
+    if FORECAST_CACHE["rawByIcao"]:
         return FORECAST_CACHE["rawByIcao"]
+    seed_data = _load_seed_snapshot()
+    if seed_data:
+        FORECAST_CACHE["rawByIcao"] = seed_data
+        FORECAST_CACHE["fetchedAt"] = now
+        FORECAST_CACHE["isSeedFallback"] = True
+        return seed_data
+    return {}
+def _resolve_hour_index(hourly: Dict[str, List[Any]], fallback_idx: int, date_iso: str, hour: int) -> int:
+    times = hourly.get("time") or []
+    target_ts = f"{date_iso}T{hour:02d}:00"
+    try:
+        return times.index(target_ts)
+    except ValueError:
+        if times:
+            return min(fallback_idx, len(times) - 1)
+        return fallback_idx
 def _normalize_hour_entry(
     icao: str,
     hourly: Dict[str, List[Any]],
@@ -124,16 +165,17 @@ def _normalize_hour_entry(
     hour: int,
     date_iso: str,
 ) -> Dict[str, Any]:
+    resolved_idx = _resolve_hour_index(hourly, idx, date_iso, hour)
     vis_list = hourly.get("visibility") or []
     temp_list = hourly.get("temperature_2m") or []
     dew_list = hourly.get("dew_point_2m") or []
     wind_list = hourly.get("wind_speed_10m") or []
     wmo_list = hourly.get("weather_code") or []
-    raw_vis = vis_list[idx] if idx < len(vis_list) and vis_list[idx] is not None else 6000
-    temp_c = temp_list[idx] if idx < len(temp_list) else None
-    dew_c = dew_list[idx] if idx < len(dew_list) else None
-    wind_kmh = wind_list[idx] if idx < len(wind_list) else None
-    wmo = wmo_list[idx] if idx < len(wmo_list) else None
+    raw_vis = vis_list[resolved_idx] if resolved_idx < len(vis_list) and vis_list[resolved_idx] is not None else 6000
+    temp_c = temp_list[resolved_idx] if resolved_idx < len(temp_list) else None
+    dew_c = dew_list[resolved_idx] if resolved_idx < len(dew_list) else None
+    wind_kmh = wind_list[resolved_idx] if resolved_idx < len(wind_list) else None
+    wmo = wmo_list[resolved_idx] if resolved_idx < len(wmo_list) else None
     eff_vis = int(round(float(raw_vis)))
     dew_spread = round(float(temp_c) - float(dew_c), 1) if (temp_c is not None and dew_c is not None) else None
     # Adjust coarse global visibility when explicit WMO fog code (45/48) or tight morning radiation-fog conditions occur
@@ -202,6 +244,7 @@ def get_7day_forecast(hour: int = 6, force_refresh: bool = False) -> Dict[str, A
         by_day[str(d)] = day_airports
     return {
         "source": "Open-Meteo Forecast API (CC BY 4.0)",
+        "dataStatus": "cached-snapshot" if FORECAST_CACHE["isSeedFallback"] else "live",
         "timezone": "Asia/Kolkata",
         "hour": target_hour,
         "days": days_meta,
